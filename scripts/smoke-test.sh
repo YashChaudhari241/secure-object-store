@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+state_dir=$(mktemp -d "${TMPDIR:-/tmp}/secure-object-store.XXXXXXXX")
+python="${OBJECT_STORE_VENV:-"$repo_dir/.venv"}/bin/python"
+server_pid=
+
+cleanup() {
+    status=$?
+    if [[ -n $server_pid ]]; then
+        kill "$server_pid" 2>/dev/null || true
+        wait "$server_pid" 2>/dev/null || true
+    fi
+    if (( status != 0 )) && [[ -f "$state_dir/server.log" ]]; then
+        cat "$state_dir/server.log" >&2
+    fi
+    rm -rf "$state_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+port=$(python3 - <<'PY'
+import socket
+
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
+)
+"$repo_dir/scripts/setup-local.sh" "$state_dir" "$port" > "$state_dir/setup.log" ||
+    { cat "$state_dir/setup.log" >&2; exit 1; }
+
+"$python" - "$state_dir" <<'PY'
+import json
+from pathlib import Path
+import secrets
+import sys
+
+state = Path(sys.argv[1])
+alice = state / "client.json"
+config = json.loads(alice.read_text())
+alice.write_text(json.dumps({**config, "password": secrets.token_urlsafe(24)}))
+(state / "bob.json").write_text(json.dumps({
+    **config, "username": "bob", "password": secrets.token_urlsafe(24),
+}))
+(state / "input.bin").write_bytes(bytes(range(256)))
+PY
+
+"$python" -u "$repo_dir/server.py" "$state_dir/server.json" >"$state_dir/server.log" 2>&1 &
+server_pid=$!
+"$python" - "$state_dir/server.crt" "$port" <<'PY'
+import socket
+import ssl
+import sys
+import time
+
+context = ssl.create_default_context(cafile=sys.argv[1])
+address = ("127.0.0.1", int(sys.argv[2]))
+deadline = time.monotonic() + 10
+while True:
+    try:
+        with socket.create_connection(address, timeout=1) as sock:
+            with context.wrap_socket(sock, server_hostname=address[0]):
+                break
+    except ConnectionRefusedError:
+        if time.monotonic() >= deadline:
+            raise SystemExit("Local server did not start within 10 seconds")
+        time.sleep(0.1)
+PY
+
+alice() { "$python" "$repo_dir/client.py" "$state_dir/client.json" "$@"; }
+bob() { "$python" "$repo_dir/client.py" "$state_dir/bob.json" "$@"; }
+
+alice signup >/dev/null
+bob signup >/dev/null
+object_id=$(alice new)
+alice write "$object_id" "$state_dir/input.bin"
+alice list | grep -Fx "$object_id" >/dev/null
+alice info "$object_id"
+alice read "$object_id" "$state_dir/output.bin"
+cmp "$state_dir/input.bin" "$state_dir/output.bin"
+
+if bob read "$object_id" "$state_dir/bob-output.bin" >"$state_dir/bob.log" 2>&1; then
+    printf 'A non-owner unexpectedly downloaded the object.\n' >&2
+    exit 1
+fi
+grep -Fx 'read failed: Invalid object ID' "$state_dir/bob.log" >/dev/null
+test ! -e "$state_dir/bob-output.bin"
+
+: >"$state_dir/empty.bin"
+alice write "$object_id" "$state_dir/empty.bin"
+alice read "$object_id" "$state_dir/output.bin"
+cmp "$state_dir/empty.bin" "$state_dir/output.bin"
+printf 'TLS smoke test passed for binary and empty files and owner-only access.\n'
