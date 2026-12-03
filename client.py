@@ -1,15 +1,22 @@
 # fa26cnt5410 project - client.py
 
-import socket
-import json
-import os
-import sys
-import secrets
+import argparse
 import getpass
 import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import ssl
+import sys
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 import crypto
+from objects import Objects
 import utils
+
 
 def load_config(config_path):
     """Load client configuration."""
@@ -22,13 +29,13 @@ def save_config(config_path, config):
     """Save client configuration."""
     assert isinstance(config_path, str) and len(config_path) > 0, "Config path must be non-empty string"
     assert isinstance(config, dict), "Config must be dictionary"
-    utils.write_json(config_path, config)
+    utils.write_json_atomic(config_path, config)
 
 def get_keypair_from_config(config):
     """
     Get or create keypair from config.
     If password in config, use it; otherwise prompt.
-    Stores private keys in config (in practice, should be more secure).
+    Derives the private keys in memory.
     """
     assert isinstance(config, dict), "Config must be dictionary"
 
@@ -64,22 +71,10 @@ def send_command(sock, command_dict, signing_key):
     assert isinstance(sock, socket.socket), "Socket must be socket object"
     assert isinstance(command_dict, dict), "Command must be dictionary"
 
-    if 'authenticator' in command_dict:
-        del command_dict['authenticator'] # remove if there since we need to hash thhe command
-
-    public_key_bytes = signing_key.public_key().public_bytes_raw()
-    command_dict['public_key'] = public_key_bytes
-
-    # Hash every request field except the authenticator.
-    command_bytes = utils.serialize_command(command_dict).encode("utf-8")
-    command_hash_bytes = hashlib.sha256(command_bytes).digest()
-
-    authenticator = crypto.create_authenticator(command_hash_bytes, signing_key)
-
-    # now add the authenticator stuff
-    command_dict['authenticator'] = authenticator
-
-    serialized_bytes = utils.serialize_command(command_dict).encode("utf-8")
+    request = {**command_dict, "public_key": signing_key.public_key().public_bytes_raw()}
+    command_bytes = utils.serialize_command(request).encode("utf-8")
+    request["authenticator"] = crypto.create_authenticator(hashlib.sha256(command_bytes).digest(), signing_key)
+    serialized_bytes = utils.serialize_command(request).encode("utf-8")
     try:
         utils.send_message(sock, serialized_bytes)
 
@@ -87,186 +82,142 @@ def send_command(sock, command_dict, signing_key):
         if response_data is None:
             raise ConnectionError("Server closed without a response")
 
-        return json.loads(response_data.decode("utf-8"))
-    except Exception as e:
-        return {'status': 'error', 'message': f'Communication error: {str(e)}'}
+        return utils.deserialize_command(response_data.decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        return {'status': 'error', 'message': f'Communication error: {exc}'}
     
 
 
-def cmd_signup(sock, config, signing_key):
-    """Send signup command - server will get the public key."""
-    assert isinstance(sock, socket.socket), "Socket must be socket object"
-    assert isinstance(config, dict), "Config must be dictionary"
-
-    # note: public key will be added by send_command() automatically
-    command = { "cmd": "signup", "username": config['username'],} 
-
-    response = send_command(sock, command, signing_key)
+def cmd_signup(sock, config, signing_key, encryption_key):
+    request = {
+        "cmd": "signup",
+        "username": config["username"],
+        "encryption_key": encryption_key.public_key().public_bytes_raw(),
+    }
+    response = send_command(sock, request, signing_key)
     if response.get("status") == "ok":
         config["list_object_id"] = response["list_object_id"]
-
     return response
 
 
-def cmd_list(sock, config, signing_key):
-    """Handle list command - retrieve file list from server."""
-    assert isinstance(sock, socket.socket), "Socket must be socket object"
-    assert isinstance(config, dict), "Config must be dictionary"
-    # The object_id for the file list should be stored in config after signup
+def cmd_write(sock, object_id, data, signing_key, encryption_key):
+    response = send_command(sock, {"cmd": "info", "object_id": object_id}, signing_key)
+    if response.get("status") != "ok":
+        return response
 
-    list_object_id = config.get('list_object_id')
-    if not list_object_id:
-        return {"status": "error", "message": "No list object ID; signup first"}
-    
-    command = {
-        'cmd': 'list',
-        'object_id': list_object_id,
-        # ...
+    info = response["info"]
+    if "write" not in info["permissions"]:
+        return {"status": "error", "message": "Invalid object ID"}
+
+    context = crypto.object_version_context(object_id, info["content_version"] + 1)
+    ciphertext, cek = crypto.sign_encrypt(context, data, signing_key)
+    request = {
+        "cmd": "write",
+        "object_id": object_id,
+        "base_version": info["content_version"],
+        "base_policy_version": info["policy_version"],
+        "ciphertext": ciphertext,
+        "headers": crypto.wrap_cek(context, cek, [encryption_key.public_key()]),
     }
-    # TODO
-    
-    response = send_command(sock, command, signing_key)
-    return response
+    return send_command(sock, request, signing_key)
 
 
-def cmd_info(sock, object_id, signing_key):
-    """Handle info command."""
-    assert isinstance(sock, socket.socket), "Socket must be socket object"
-    assert isinstance(object_id, str) and len(object_id) > 0, "Object ID must be non-empty string"
-    command = {
-        'cmd': 'info',
-        'object_id': object_id,
-        # ...
-    }
-    # TODO
+def cmd_read(sock, object_id, destination, signing_key, encryption_key):
+    response = send_command(sock, {"cmd": "read", "object_id": object_id}, signing_key)
+    if response.get("status") != "ok":
+        return response
+    writer_key = response["writer_key"]
+    if writer_key != signing_key.public_key().public_bytes_raw():
+        return {"status": "error", "message": "Unexpected writer for an owner-only object"}
 
-    response = send_command(sock, command, signing_key)
-    return response
-
-def cmd_read(sock, object_id, signing_key):
-    """Handle read command."""
-    assert isinstance(sock, socket.socket), "Socket must be socket object"
-    assert isinstance(object_id, str) and len(object_id) > 0, "Object ID must be non-empty string"
-    command = {
-        'cmd': 'read',
-        'object_id': object_id,
-        # ...
-    }
-    # TODO
-    
-    response = send_command(sock, command, signing_key)
-    return response
-
-def cmd_write(sock, object_id, data, signing_key):
-    """Handle write command."""
-    assert isinstance(sock, socket.socket), "Socket must be socket object"
-    assert isinstance(object_id, str) and len(object_id) > 0, "Object ID must be non-empty string"
-    assert isinstance(data, str), "Data must be string (would be b64 encoded in real implementation)"
-    command = {
-        'cmd': 'write',
-        'object_id': object_id,
-                # ...
-    }
-    # TODO
-    
-    response = send_command(sock, command, signing_key)
-    return response
-
-def cmd_share(sock, user_publickey, object_id, access_rights, expiration, signing_key):
-    """Handle share command."""
-    assert isinstance(sock, socket.socket), "Socket must be socket object"
-    assert isinstance(user_publickey, str) and len(user_publickey) > 0, "User public key must be non-empty string"
-    assert isinstance(object_id, str) and len(object_id) > 0, "Object ID must be non-empty string"
-    assert isinstance(access_rights, str) and len(access_rights) > 0, "Access rights must be non-empty string"
-    assert isinstance(expiration, str) and len(expiration) > 0, "Expiration must be non-empty string"
-    command = {
-        'cmd': 'share',
-        'user_publickey': user_publickey,
-        'object_id': object_id,
-        'access_rights': access_rights,
-        'expiration': expiration,
-                # ...
-    }
-    # TODO
-    
-    response = send_command(sock, command, signing_key)
-    return response
-
-def cmd_delete(sock, object_id, signing_key):
-    """Handle delete command."""
-    assert isinstance(sock, socket.socket), "Socket must be socket object"
-    assert isinstance(object_id, str) and len(object_id) > 0, "Object ID must be non-empty string"
-    command = {
-        'cmd': 'delete',
-        'object_id': object_id,
-            # ...
-    }
-    # TODO
-    
-    response = send_command(sock, command, signing_key)
-    return response
+    context = crypto.object_version_context(object_id, response["content_version"])
+    cek, status = crypto.unwrap_cek(context, response["headers"], encryption_key)
+    if cek is None:
+        return {"status": "error", "message": f"Key verification failed: {status}"}
+    data, status = crypto.decrypt_verify(
+        context, response["ciphertext"], cek, Ed25519PublicKey.from_public_bytes(writer_key)
+    )
+    if data is None:
+        return {"status": "error", "message": f"Content verification failed: {status}"}
+    utils.write_bytes_atomic(destination, data)
+    return {"status": "ok"}
 
 
-def main(config_path):
-    """Main client entry point."""
-    assert isinstance(config_path, str) and len(config_path) > 0, "Config path must be non-empty string"
-    config = load_config(config_path)
-    
-    # Get server connection info from config
-    server_ip = config.get('server_ip', '127.0.0.1')
-    server_port = config.get('server_port', 8282)
-    assert isinstance(server_ip, str) and len(server_ip) > 0, "Server IP must be non-empty string"
-    assert isinstance(server_port, int) and 0 < server_port < 65536, "Server port must be valid integer"
-    
-    # Connect to server
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description="Secure object store client")
+    parser.add_argument("config_file")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("signup", "new", "list"):
+        commands.add_parser(name)
+    for name in ("info", "read", "write"):
+        command = commands.add_parser(name)
+        command.add_argument("object_id")
+        if name != "info":
+            command.add_argument("file", type=Path)
+    args = parser.parse_args(argv)
+    if hasattr(args, "object_id") and not Objects.is_valid_id(args.object_id):
+        parser.error("Invalid object ID")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    command = args.command
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.connect((server_ip, server_port))
-        print(f"Connected to server at {server_ip}:{server_port}")
-    except Exception as e:
-        print(f"Failed to connect to server: {e}")
-        return
-    
-    # Parse command line arguments
-    assert len(sys.argv) >= 3, "Usage: python client.py <config_file> <command> [args...]"
-    command = sys.argv[2]
+        config = load_config(args.config_file)
+        if command != "signup" and not config.get("salt"):
+            raise ValueError("Run signup first")
+        new_salt = not config.get("salt")
+        signing_key, encryption_key = get_keypair_from_config(config)
+        # Persist the salt before signup so a lost response cannot strand the account.
+        if new_salt:
+            save_config(args.config_file, config)
 
-    signing_key, encryption_key = get_keypair_from_config(config)
-    save_config(config_path, config)
-    
-    if command == 'signup':
-        response = cmd_signup(sock, config, signing_key)        
-        if response.get("status") == "ok":
-            save_config(config_path, config)
+        if command == "write":
+            with args.file.open("rb") as source:
+                data = source.read(crypto.MAX_FILE_BYTES + 1)
+            if len(data) > crypto.MAX_FILE_BYTES:
+                raise ValueError(f"File exceeds the {crypto.MAX_FILE_BYTES}-byte limit")
 
-    elif command == 'list':
-        response = cmd_list(sock, config, signing_key)
-    elif command == 'info':
-        assert len(sys.argv) >= 4, "Usage: info <object_id>"
-        response = cmd_info(sock, sys.argv[3], signing_key)
-    elif command == 'read':
-        assert len(sys.argv) >= 4, "Usage: read <object_id>"
-        response = cmd_read(sock, sys.argv[3], signing_key)
-    elif command == 'write':
-        assert len(sys.argv) >= 5, "Usage: write <object_id> <data>"
-        response = cmd_write(sock, sys.argv[3], sys.argv[4], signing_key)
-    elif command == 'share':
-        assert len(sys.argv) >= 7, "Usage: share <user_publickey> <object_id> <access_rights> <expiration>"
-        response = cmd_share(sock, sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], signing_key)
-    elif command == 'delete':
-        assert len(sys.argv) >= 4, "Usage: delete <object_id>"
-        response = cmd_delete(sock, sys.argv[3], signing_key)
-    else:
-        print(f"Unknown command: {command}")
+        server_ip = config.get("server_ip", "127.0.0.1")
+        server_port = config.get("server_port", 8282)
+        tls_context = ssl.create_default_context(cafile=config.get("tls_ca_file"))
+        with socket.create_connection((server_ip, server_port), timeout=30) as raw_sock:
+            with tls_context.wrap_socket(raw_sock, server_hostname=server_ip) as sock:
+                if command == "signup":
+                    response = cmd_signup(sock, config, signing_key, encryption_key)
+                elif command == "write":
+                    response = cmd_write(sock, args.object_id, data, signing_key, encryption_key)
+                elif command == "read":
+                    response = cmd_read(sock, args.object_id, args.file, signing_key, encryption_key)
+                elif command == "new":
+                    request = {"cmd": "new", "list_object_id": config.get("list_object_id")}
+                    response = send_command(sock, request, signing_key)
+                else:
+                    object_id = config.get("list_object_id") if command == "list" else args.object_id
+                    if object_id is None:
+                        raise ValueError("Run signup to retrieve your ownership index")
+                    response = send_command(sock, {"cmd": command, "object_id": object_id}, signing_key)
+        if response.get("status") != "ok":
+            raise ValueError(response.get("message", "Unknown error"))
 
-    if response.get("status") == "ok":
-        print(f"{command} successful")
-    else:
-        print(f"{command} failed: {response.get('message')}")
-    
-    sock.close()
+        if command == "signup":
+            save_config(args.config_file, config)
+            print("signup successful")
+        elif command == "new":
+            print(response["object_id"])
+        elif command == "list":
+            for object_id in response["object_ids"]:
+                print(object_id)
+        elif command == "info":
+            print(json.dumps(response["info"], indent=2))
+        else:
+            print(f"{command} successful")
+    except (OSError, ValueError) as exc:
+        print(f"{command} failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
-if __name__ == '__main__':
-    assert len(sys.argv) >= 2, "Usage: python client.py <config_file>"
-    main(sys.argv[1])
 
+if __name__ == "__main__":
+    sys.exit(main())

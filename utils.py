@@ -3,6 +3,8 @@
 import json
 import base64
 import os
+import tempfile
+import time
 
 MAX_MESSAGE_BYTES = 32 * 1024 * 1024 
 
@@ -17,14 +19,21 @@ def write_json(filepath, data):
         json.dump(data, f, indent=2)
 
 def write_json_atomic(filepath, data):
-    temp_path = filepath + ".tmp"
-    try:
-        with open(temp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        os.replace(temp_path, filepath)
-    finally:
-        if os.path.exists(temp_path):
-            os.unlink(temp_path)
+    write_bytes_atomic(filepath, json.dumps(data, indent=2).encode("utf-8"))
+
+
+def write_bytes_atomic(filepath, data):
+    # Write in the destination directory so the replacement stays on one filesystem.
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(filepath) or ".", delete=False) as file:
+        temp_path = file.name
+        try:
+            file.write(data)
+            file.close()
+            os.replace(temp_path, filepath)
+        finally:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+
 
 def bytes_to_b64(data):
     assert isinstance(data, bytes), "Input must be bytes"
@@ -102,8 +111,9 @@ def send_message(sock, payload):
     sock.sendall(len(payload).to_bytes(8, "big"))
     sock.sendall(payload)
 
-def recv_message(sock):
-    header = recv_exact(sock, 8, allow_eof=True)
+def recv_message(sock, *, deadline=None):
+    """Read one frame, optionally updating the socket timeout against a monotonic deadline."""
+    header = recv_exact(sock, 8, allow_eof=True, deadline=deadline)
 
     if header is None:
         return None
@@ -113,11 +123,16 @@ def recv_message(sock):
     if not 1 <= size <= MAX_MESSAGE_BYTES:
         raise ValueError("Invalid message size")
 
-    return recv_exact(sock, size)
+    return recv_exact(sock, size, deadline=deadline)
 
-def recv_exact(sock, size, allow_eof=False):
+def recv_exact(sock, size, allow_eof=False, *, deadline=None):
     result = bytearray()
     while len(result) < size:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Message read deadline exceeded")
+            sock.settimeout(remaining)
         chunk = sock.recv(min(size - len(result), 64 * 1024))
 
         if not chunk:

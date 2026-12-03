@@ -14,6 +14,9 @@ import time
 import utils
 
 MAX_TIMESTAMP_GAP_AUTHENTICATOR = 120
+CONTENT_OVERHEAD = 12 + 16 + 64  # AES-GCM nonce, tag, and Ed25519 signature.
+# Leave room for base64 expansion, the CEK header, and signed request fields.
+MAX_FILE_BYTES = (utils.MAX_MESSAGE_BYTES - 4096) * 3 // 4
 
 SECURE_STORAGE_AUTH_PREFIX = b"secure-storage-auth-v1\x00"
 SECURE_STORAGE_PAYLOAD_PREFIX = b"secure-storage-payload-v1\x00"
@@ -52,13 +55,18 @@ def get_keypair(username, password, salt, iterations=100000):
     return ed25519_priv, x25519_priv 
 
 
+def object_version_context(object_id, version):
+    """Bind ciphertext, its signature, and its CEK headers to one content revision."""
+    return bytes.fromhex(object_id) + version.to_bytes(8, "big")
+
+
 def sign_encrypt(object_id_bytes, data, private_key):
     """
     Sign the plaintext with Ed25519 private key, then
     encrypt data with a randomly generated CEK using AES-GCM.
     Returns (ciphertext, cek)
     """
-    assert isinstance(data, bytes) and len(data) > 0, "Data must be bytes"
+    assert isinstance(data, bytes), "Data must be bytes"
     assert isinstance(object_id_bytes, bytes) and len(object_id_bytes) > 0, "Object id must be bytes"
     assert private_key is not None, "Private key must not be None"
 
@@ -66,7 +74,7 @@ def sign_encrypt(object_id_bytes, data, private_key):
     associated_data = SECURE_STORAGE_OBJECT_PREFIX + object_id_bytes
 
     # 1. Sign and pack the payload
-    signature = private_key.sign(SECURE_STORAGE_PAYLOAD_PREFIX + data)
+    signature = private_key.sign(SECURE_STORAGE_PAYLOAD_PREFIX + object_id_bytes + data)
     payload_bytes = data + signature
     
     # 2. Generate a fresh Content Encryption Key (CEK) and a nonce
@@ -92,7 +100,7 @@ def decrypt_verify(object_id_bytes, ciphertext, cek, public_key):
 
     associated_data = SECURE_STORAGE_OBJECT_PREFIX + object_id_bytes
 
-    if len(ciphertext) < 92: # 12 (nonce) + 16 (GCM) + 64 (sig)
+    if len(ciphertext) < CONTENT_OVERHEAD:
         return None, "invalid ciphertext!"
 
     if len(cek) != 32:
@@ -114,7 +122,7 @@ def decrypt_verify(object_id_bytes, ciphertext, cek, public_key):
     signature = decrypted_payload_bytes[-64:]
 
     try:
-        public_key.verify(signature, SECURE_STORAGE_PAYLOAD_PREFIX + data)
+        public_key.verify(signature, SECURE_STORAGE_PAYLOAD_PREFIX + object_id_bytes + data)
     except InvalidSignature:
         return None, "invalid signature!"
     
