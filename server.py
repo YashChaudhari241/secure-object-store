@@ -73,7 +73,11 @@ def dispatch(command, store):
         if list_id is not None and not Objects.is_valid_id(list_id):
             raise StoreError("Invalid object ID")
         return {"status": "ok", "object_id": store.new(caller, list_id)}
-    if action not in ("info", "list", "read", "write", "delete"):
+    if action == "recipient_key":
+        return {"status": "ok", "recipient": store.recipient_key(caller, command.get("username"))}
+    if action == "list_shared":
+        return {"status": "ok", "object_ids": store.list_shared(caller)}
+    if action not in ("info", "list", "read", "write", "delete", "share", "revoke"):
         raise StoreError("Unsupported command")
     if not Objects.is_valid_id(object_id):
         raise StoreError("Invalid object ID")
@@ -86,6 +90,10 @@ def dispatch(command, store):
     if action == "delete":
         store.delete(caller, object_id)
         return {"status": "ok"}
+    if action == "share":
+        return {"status": "ok", **store.share(caller, object_id, command)}
+    if action == "revoke":
+        return {"status": "ok", **store.revoke(caller, object_id, command)}
     return {"status": "ok", "content_version": store.write(caller, object_id, command)}
 
 

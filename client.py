@@ -10,12 +10,25 @@ import secrets
 import socket
 import ssl
 import sys
+import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 
 import crypto
 from objects import Objects
 import utils
+
+
+def _display(value):
+    """Render a response for printing, hex-encoding any bytes it carries."""
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, dict):
+        return {key: _display(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_display(item) for item in value]
+    return value
 
 
 def load_config(config_path):
@@ -121,6 +134,16 @@ def cmd_signup(sock, config, signing_key, encryption_key):
     return response
 
 
+def _reader_public_keys(owner_encryption_key, readers, *, exclude=None):
+    """Owner plus every grantee's X25519 public key, optionally dropping one reader."""
+    keys = [owner_encryption_key.public_key()]
+    for reader in readers:
+        if exclude is not None and reader["encryption_key"] == exclude:
+            continue
+        keys.append(X25519PublicKey.from_public_bytes(reader["encryption_key"]))
+    return keys
+
+
 def cmd_write(sock, object_id, data, signing_key, encryption_key):
     response = send_command(sock, {"cmd": "info", "object_id": object_id}, signing_key)
     if response.get("status") != "ok":
@@ -132,13 +155,15 @@ def cmd_write(sock, object_id, data, signing_key, encryption_key):
 
     context = crypto.object_version_context(object_id, info["content_version"] + 1)
     ciphertext, cek = crypto.sign_encrypt(context, data, signing_key)
+    # Wrap the fresh CEK for the owner and every current reader.
+    recipients = _reader_public_keys(encryption_key, info.get("readers", []))
     request = {
         "cmd": "write",
         "object_id": object_id,
         "base_version": info["content_version"],
         "base_policy_version": info["policy_version"],
         "ciphertext": ciphertext,
-        "headers": crypto.wrap_cek(context, cek, [encryption_key.public_key()]),
+        "headers": crypto.wrap_cek(context, cek, recipients),
     }
     return send_command(sock, request, signing_key)
 
@@ -148,7 +173,9 @@ def cmd_read(sock, object_id, destination, signing_key, encryption_key):
     if response.get("status") != "ok":
         return response
     writer_key = response["writer_key"]
-    if writer_key != signing_key.public_key().public_bytes_raw():
+    # For an object we own the writer must be us; a shared read trusts the
+    # server-reported writer and still verifies the content signature below.
+    if response.get("role") == "owner" and writer_key != signing_key.public_key().public_bytes_raw():
         return {"status": "error", "message": "Unexpected writer for an owner-only object"}
 
     context = crypto.object_version_context(object_id, response["content_version"])
@@ -164,17 +191,136 @@ def cmd_read(sock, object_id, destination, signing_key, encryption_key):
     return {"status": "ok"}
 
 
+def cmd_share(sock, object_id, grantee, expires_in, signing_key, encryption_key):
+    lookup = send_command(sock, {"cmd": "recipient_key", "username": grantee}, signing_key)
+    if lookup.get("status") != "ok":
+        return lookup
+    recipient = lookup["recipient"]
+    grantee_key = recipient["signing_key"]
+    grantee_encryption = X25519PublicKey.from_public_bytes(recipient["encryption_key"])
+
+    info_response = send_command(sock, {"cmd": "info", "object_id": object_id}, signing_key)
+    if info_response.get("status") != "ok":
+        return info_response
+    info = info_response["info"]
+    if "share" not in info.get("permissions", []):
+        return {"status": "error", "message": "Invalid object ID"}
+
+    read_response = send_command(sock, {"cmd": "read", "object_id": object_id}, signing_key)
+    if read_response.get("status") != "ok":
+        return read_response
+    if read_response["content_version"] != info["content_version"]:
+        return {"status": "error", "message": "Object changed during share; retry"}
+
+    context = crypto.object_version_context(object_id, info["content_version"])
+    cek, status = crypto.unwrap_cek(context, read_response["headers"], encryption_key)
+    if cek is None:
+        return {"status": "error", "message": f"Key verification failed: {status}"}
+
+    # Keep every existing reader's header and add one for the new recipient.
+    new_headers = list(read_response["headers"]) + crypto.wrap_cek(context, cek, [grantee_encryption])
+    grant_id = Objects.new_id()
+    expires_at = int(time.time()) + expires_in if expires_in is not None else None
+    object_id_bytes = bytes.fromhex(object_id)
+    signature = crypto.sign_grant(object_id_bytes, grant_id, grantee_key, "read", expires_at, signing_key)
+    request = {
+        "cmd": "share",
+        "object_id": object_id,
+        "grantee": grantee,
+        "grantee_key": grantee_key,
+        "rights": "read",
+        "expires_at": expires_at,
+        "grant_id": grant_id,
+        "signature": signature,
+        "base_version": info["content_version"],
+        "base_policy_version": info["policy_version"],
+        "headers": new_headers,
+    }
+    return send_command(sock, request, signing_key)
+
+
+def cmd_revoke(sock, object_id, grantee, lazy, signing_key, encryption_key):
+    lookup = send_command(sock, {"cmd": "recipient_key", "username": grantee}, signing_key)
+    if lookup.get("status") != "ok":
+        return lookup
+    recipient = lookup["recipient"]
+    grantee_key = recipient["signing_key"]
+    grantee_encryption = recipient["encryption_key"]
+
+    info_response = send_command(sock, {"cmd": "info", "object_id": object_id}, signing_key)
+    if info_response.get("status") != "ok":
+        return info_response
+    info = info_response["info"]
+    if "revoke" not in info.get("permissions", []):
+        return {"status": "error", "message": "Invalid object ID"}
+    policy_version = info["policy_version"]
+    object_id_bytes = bytes.fromhex(object_id)
+
+    if lazy:
+        # Lazy: ask the server to drop the grant and header and flag a rekey.
+        signature = crypto.sign_revocation(object_id_bytes, grantee_key, policy_version, True, signing_key)
+        request = {
+            "cmd": "revoke", "lazy": True, "object_id": object_id, "grantee_key": grantee_key,
+            "base_policy_version": policy_version, "signature": signature,
+        }
+        return send_command(sock, request, signing_key)
+
+    # Active: re-encrypt the current content under a fresh CEK for the readers that remain.
+    read_response = send_command(sock, {"cmd": "read", "object_id": object_id}, signing_key)
+    if read_response.get("status") != "ok":
+        return read_response
+    if read_response["content_version"] != info["content_version"]:
+        return {"status": "error", "message": "Object changed during revoke; retry"}
+    content_version = read_response["content_version"]
+    old_context = crypto.object_version_context(object_id, content_version)
+    cek, status = crypto.unwrap_cek(old_context, read_response["headers"], encryption_key)
+    if cek is None:
+        return {"status": "error", "message": f"Key verification failed: {status}"}
+    plaintext, status = crypto.decrypt_verify(
+        old_context, read_response["ciphertext"], cek,
+        Ed25519PublicKey.from_public_bytes(read_response["writer_key"]),
+    )
+    if plaintext is None:
+        return {"status": "error", "message": f"Content verification failed: {status}"}
+
+    remaining = _reader_public_keys(encryption_key, info.get("readers", []), exclude=grantee_encryption)
+    new_version = content_version + 1
+    new_context = crypto.object_version_context(object_id, new_version)
+    new_ciphertext, new_cek = crypto.sign_encrypt(new_context, plaintext, signing_key)
+    new_headers = crypto.wrap_cek(new_context, new_cek, remaining)
+    signature = crypto.sign_revocation(object_id_bytes, grantee_key, policy_version, False, signing_key)
+    request = {
+        "cmd": "revoke", "lazy": False, "object_id": object_id, "grantee_key": grantee_key,
+        "base_version": content_version, "base_policy_version": policy_version,
+        "ciphertext": new_ciphertext, "headers": new_headers, "signature": signature,
+    }
+    return send_command(sock, request, signing_key)
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description="Secure object store client")
     parser.add_argument("config_file")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("signup", "new", "list"):
+    for name in ("signup", "new"):
         commands.add_parser(name)
+    list_command = commands.add_parser("list")
+    list_command.add_argument("--shared", action="store_true",
+                              help="list objects shared with you instead of your own")
     for name in ("info", "read", "write", "delete"):
         command = commands.add_parser(name)
         command.add_argument("object_id")
         if name in ("read", "write"):
             command.add_argument("file", type=Path)
+    share_command = commands.add_parser("share")
+    share_command.add_argument("object_id")
+    share_command.add_argument("grantee")
+    share_command.add_argument("--expires-in", type=int, default=None, dest="expires_in",
+                               help="seconds until the grant expires (default: no expiry)")
+    revoke_command = commands.add_parser("revoke")
+    revoke_command.add_argument("object_id")
+    revoke_command.add_argument("grantee")
+    revoke_command.add_argument("--lazy", action="store_true",
+                                help="revoke without re-encrypting now (rekeys on the next write)")
     args = parser.parse_args(argv)
     if hasattr(args, "object_id") and not Objects.is_valid_id(args.object_id):
         parser.error("Invalid object ID")
@@ -221,11 +367,22 @@ def main(argv=None):
                     response = send_command(sock, request, signing_key)
                 elif command == "delete":
                     response = send_command(sock, {"cmd": "delete", "object_id": args.object_id}, signing_key)
+                elif command == "share":
+                    response = cmd_share(sock, args.object_id, args.grantee, args.expires_in,
+                                         signing_key, encryption_key)
+                elif command == "revoke":
+                    response = cmd_revoke(sock, args.object_id, args.grantee, args.lazy,
+                                          signing_key, encryption_key)
+                elif command == "list":
+                    if args.shared:
+                        response = send_command(sock, {"cmd": "list_shared"}, signing_key)
+                    else:
+                        list_id = config.get("list_object_id")
+                        if list_id is None:
+                            raise ValueError("Run signup to retrieve your ownership index")
+                        response = send_command(sock, {"cmd": "list", "object_id": list_id}, signing_key)
                 else:
-                    object_id = config.get("list_object_id") if command == "list" else args.object_id
-                    if object_id is None:
-                        raise ValueError("Run signup to retrieve your ownership index")
-                    response = send_command(sock, {"cmd": command, "object_id": object_id}, signing_key)
+                    response = send_command(sock, {"cmd": command, "object_id": args.object_id}, signing_key)
         if response.get("status") != "ok":
             raise ValueError(response.get("message", "Unknown error"))
 
@@ -238,7 +395,11 @@ def main(argv=None):
             for object_id in response["object_ids"]:
                 print(object_id)
         elif command == "info":
-            print(json.dumps(response["info"], indent=2))
+            print(json.dumps(_display(response["info"]), indent=2))
+        elif command == "share":
+            print(f"share successful (grant {response['grant_id']})")
+        elif command == "revoke":
+            print(f"revoke successful ({response['mode']})")
         else:
             print(f"{command} successful")
     except (OSError, ValueError) as exc:

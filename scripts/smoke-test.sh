@@ -95,6 +95,27 @@ alice write "$object_id" "$state_dir/empty.bin"
 alice read "$object_id" "$state_dir/output.bin"
 cmp "$state_dir/empty.bin" "$state_dir/output.bin"
 
+# Sharing and revocation: Alice shares a second object with Bob, who can read it
+# until Alice revokes him, after which the server denies him.
+shared_id=$(alice new)
+alice write "$shared_id" "$state_dir/input.bin"
+alice share "$shared_id" bob
+alice info "$shared_id" | grep -F '"username": "bob"' >/dev/null
+bob list --shared | grep -Fx "$shared_id" >/dev/null
+bob read "$shared_id" "$state_dir/bob-shared.bin"
+cmp "$state_dir/input.bin" "$state_dir/bob-shared.bin"
+
+alice revoke "$shared_id" bob
+if bob read "$shared_id" "$state_dir/bob-revoked.bin" >"$state_dir/revoked.log" 2>&1; then
+    printf 'A revoked reader unexpectedly downloaded the object.\n' >&2
+    exit 1
+fi
+grep -Fx 'read failed: Invalid object ID' "$state_dir/revoked.log" >/dev/null
+test ! -e "$state_dir/bob-revoked.bin"
+# Alice can still read the re-encrypted content.
+alice read "$shared_id" "$state_dir/output.bin"
+cmp "$state_dir/input.bin" "$state_dir/output.bin"
+
 # Cross-device salt recovery: a config with no salt recovers it from the server,
 # derives the same keys, and finds Alice's existing ownership index.
 "$python" - "$state_dir" <<'PY'
@@ -119,4 +140,4 @@ fi
 grep -Fx 'info failed: Invalid object ID' "$state_dir/deleted.log" >/dev/null
 alice2 list | grep -Fx "$object_id" && { printf 'Deleted object still listed.\n' >&2; exit 1; } || true
 
-printf 'TLS smoke test passed for binary/empty round trips, owner-only access, salt recovery, and delete.\n'
+printf 'TLS smoke test passed for round trips, owner-only access, sharing, revocation, salt recovery, and delete.\n'

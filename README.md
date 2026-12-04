@@ -46,6 +46,32 @@ can be empty. The client verifies downloaded content before replacing the
 destination file. `delete` is owner-only and removes the object and its
 write history.
 
+## Sharing and revocation
+
+```sh
+# Grant another registered user read access (optionally with an expiry).
+python client.py client.json share "$object_id" bob
+python client.py client.json share "$object_id" bob --expires-in 3600
+
+# See who has access, and list objects shared with you.
+python client.py client.json info "$object_id"
+python client.py client.json list --shared
+
+# Withdraw access. Active (default) re-encrypts now under a fresh key;
+# --lazy drops the grant immediately and rekeys on the next write.
+python client.py client.json revoke "$object_id" bob
+python client.py client.json revoke "$object_id" bob --lazy
+```
+
+A grant is an owner-signed record bound to the recipient's registered keys,
+`read` rights, a unique id, and an optional expiry. The server checks live
+grants on every access, sweeps expired grants whenever it loads an object's
+metadata (so access ends even while the owner is offline), and keeps an
+append-only audit log of every share, revoke, expiry, write, and delete.
+A revoked or expired reader's cached key still decrypts ciphertext it already
+holds, but every version written after revocation uses a fresh key wrapped
+only for the remaining readers.
+
 Set `max_bytes_per_user` in the server config to cap each owner's total
 stored ciphertext. Signup records the account's PBKDF2 salt on the server,
 so a client on a second machine with the same `username` and `password` but
