@@ -33,9 +33,13 @@ def handle_client(conn, addr, store, nonce_db):
                 break
 
             try:
-                command = decode_and_verify_command(data)
-                _record_nonce(nonce_db, command["public_key"], command["authenticator"])
-                response = dispatch(command, store)
+                probe = utils.deserialize_command(data.decode("utf-8"))
+                if probe.get("cmd") == "get_salt":
+                    response = dispatch_unauthenticated(probe, store)
+                else:
+                    command = decode_and_verify_command(data)
+                    _record_nonce(nonce_db, command["public_key"], command["authenticator"])
+                    response = dispatch(command, store)
             except ValueError as exc:
                 response = {"status": "error", "message": str(exc)}
             except Exception:
@@ -62,14 +66,14 @@ def dispatch(command, store):
 
     if action == "signup":
         username = command.get("username")
-        list_id = store.signup(username, caller, command.get("encryption_key"))
+        list_id = store.signup(username, caller, command.get("encryption_key"), command.get("salt"))
         return {"status": "ok", "username": username, "list_object_id": list_id}
     if action == "new":
         list_id = command.get("list_object_id")
         if list_id is not None and not Objects.is_valid_id(list_id):
             raise StoreError("Invalid object ID")
         return {"status": "ok", "object_id": store.new(caller, list_id)}
-    if action not in ("info", "list", "read", "write"):
+    if action not in ("info", "list", "read", "write", "delete"):
         raise StoreError("Unsupported command")
     if not Objects.is_valid_id(object_id):
         raise StoreError("Invalid object ID")
@@ -79,7 +83,17 @@ def dispatch(command, store):
         return {"status": "ok", "info": store.info(caller, object_id)}
     if action == "read":
         return {"status": "ok", **store.read(caller, object_id)}
+    if action == "delete":
+        store.delete(caller, object_id)
+        return {"status": "ok"}
     return {"status": "ok", "content_version": store.write(caller, object_id, command)}
+
+
+def dispatch_unauthenticated(command, store):
+    """Handle the few requests a client issues before it can derive its keys."""
+    if command.get("cmd") == "get_salt":
+        return {"status": "ok", "salt": store.get_salt(command.get("username"))}
+    raise ValueError("Unsupported command")
 
 
 def decode_and_verify_command(data):
@@ -156,10 +170,14 @@ def main(config_path):
     assert isinstance(bind_ip, str) and len(bind_ip) > 0, "Bind IP must be non-empty string"
     assert isinstance(port, int) and 0 < port < 65536, "Port must be valid integer"
 
+    quota_bytes = config.get("max_bytes_per_user")
+    assert quota_bytes is None or (isinstance(quota_bytes, int) and quota_bytes > 0), \
+        "max_bytes_per_user must be a positive integer when set"
+
     tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls_context.load_cert_chain(config["tls_certfile"], config["tls_keyfile"])
     
-    store = ObjectStore(storage_root)
+    store = ObjectStore(storage_root, quota_bytes=quota_bytes)
     nonce_db = os.path.join(storage_root, "request_nonces.sqlite3")
     _init_nonce_db(nonce_db)
     slots = threading.BoundedSemaphore(THREAD_POOL_SIZE)

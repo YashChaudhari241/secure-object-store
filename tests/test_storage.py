@@ -109,6 +109,42 @@ class ObjectStoreTests(unittest.TestCase):
             self.store.write(self.owner, self.object_id, self.make_write(b"replacement", base_version=1))
         self.assertEqual(self.store.read(self.owner, self.object_id), original)
 
+    def test_owner_only_delete_removes_object_and_history(self):
+        self.store.write(self.owner, self.object_id, self.make_write(b"payload"))
+        other = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        with self.assertRaisesRegex(StoreError, "^Invalid object ID$"):
+            self.store.delete(other, self.object_id)
+        self.store.delete(self.owner, self.object_id)
+        with self.assertRaisesRegex(StoreError, "^Invalid object ID$"):
+            self.store.info(self.owner, self.object_id)
+        self.assertEqual(self.store.list_objects(self.owner, self.list_id), [])
+        with self.store.transaction() as db:
+            remaining = db.execute("SELECT COUNT(*) AS count FROM write_audit").fetchone()["count"]
+        self.assertEqual(remaining, 0)
+
+    def test_quota_blocks_write_that_would_exceed_limit(self):
+        store = ObjectStore(self.root, quota_bytes=crypto.CONTENT_OVERHEAD + 4)
+        with self.assertRaisesRegex(StoreError, "Storage quota exceeded"):
+            store.write(self.owner, self.object_id, self.make_write(b"12345"))
+        # A write within the quota still commits, and overwriting it frees the old bytes.
+        self.assertEqual(store.write(self.owner, self.object_id, self.make_write(b"1234")), 1)
+        self.assertEqual(
+            store.write(self.owner, self.object_id, self.make_write(b"4321", base_version=1)), 2
+        )
+
+    def test_salt_recovery_returns_stored_salt_and_stable_decoy(self):
+        salt = utils.bytes_to_b64(b"0123456789abcdef")
+        bob_signing = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        bob_encryption = X25519PrivateKey.generate().public_key().public_bytes_raw()
+        self.store.signup("bob", bob_signing, bob_encryption, salt)
+        self.assertEqual(self.store.get_salt("bob"), salt)
+        # An unknown username yields a stable decoy, not an error, so lookups
+        # cannot distinguish registered from unregistered accounts.
+        decoy = self.store.get_salt("ghost")
+        self.assertEqual(decoy, self.store.get_salt("ghost"))
+        self.assertNotEqual(decoy, salt)
+        self.assertEqual(len(utils.b64_to_bytes(decoy)), 16)
+
     def test_legacy_account_index_and_empty_object_keep_ids(self):
         legacy_root = self.root / "legacy"
         list_id, object_id = Objects.new_id(), Objects.new_id()

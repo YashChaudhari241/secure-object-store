@@ -1,7 +1,10 @@
 """Transactional storage for the owner-only object workflow."""
 
 from contextlib import closing, contextmanager
+import hashlib
+import hmac
 from pathlib import Path
+import secrets
 import sqlite3
 import time
 
@@ -17,8 +20,9 @@ class StoreError(ValueError):
 
 
 class ObjectStore:
-    def __init__(self, root):
+    def __init__(self, root, quota_bytes=None):
         self.root = Path(root)
+        self.quota_bytes = quota_bytes
         self.root.mkdir(parents=True, exist_ok=True)
         with self.transaction(write=True) as db:
             db.execute("""
@@ -32,9 +36,19 @@ class ObjectStore:
                     username TEXT PRIMARY KEY,
                     signing_key BLOB NOT NULL REFERENCES identities(signing_key),
                     list_id TEXT NOT NULL UNIQUE,
-                    created_at INTEGER NOT NULL
+                    created_at INTEGER NOT NULL,
+                    salt TEXT
                 )
             """)
+            # Older databases predate the salt column; add it if missing.
+            if not any(column["name"] == "salt"
+                       for column in db.execute("PRAGMA table_info(accounts)")):
+                db.execute("ALTER TABLE accounts ADD COLUMN salt TEXT")
+            db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
+            if db.execute("SELECT 1 FROM meta WHERE key = 'salt_secret'").fetchone() is None:
+                # Server secret that derives a stable decoy salt for unknown usernames,
+                # so a salt lookup cannot be used to enumerate accounts.
+                db.execute("INSERT INTO meta VALUES ('salt_secret', ?)", (secrets.token_bytes(32),))
             db.execute("""
                 CREATE TABLE IF NOT EXISTS objects (
                     object_id TEXT PRIMARY KEY,
@@ -95,7 +109,8 @@ class ObjectStore:
             if len(signing_key) != 32 or metadata.get("kind") != "ownership_index":
                 raise ValueError("Invalid legacy account")
             db.execute("INSERT OR IGNORE INTO identities (signing_key) VALUES (?)", (signing_key,))
-            db.execute("INSERT INTO accounts VALUES (?, ?, ?, ?)",
+            db.execute("INSERT INTO accounts (username, signing_key, list_id, created_at) "
+                       "VALUES (?, ?, ?, ?)",
                        (username, signing_key, list_id, metadata["created_at"]))
             indexes.add(list_id)
             for object_id in utils.read_json(path)["object_ids"]:
@@ -133,11 +148,13 @@ class ObjectStore:
             """, (object_id, object_id)).fetchone() is None:
                 return object_id
 
-    def signup(self, username, signing_key, encryption_key):
+    def signup(self, username, signing_key, encryption_key, salt=None):
         if not isinstance(username, str) or not username.strip():
             raise StoreError("Username must be non-empty")
         if not isinstance(encryption_key, bytes) or len(encryption_key) != 32:
             raise StoreError("Invalid encryption public key")
+        if salt is not None and (not isinstance(salt, str) or len(salt) < 12):
+            raise StoreError("Invalid salt")
         try:
             X25519PrivateKey.generate().exchange(X25519PublicKey.from_public_bytes(encryption_key))
         except ValueError as exc:
@@ -155,14 +172,36 @@ class ObjectStore:
                 if identity["encryption_key"] is None:
                     db.execute("UPDATE identities SET encryption_key = ? WHERE signing_key = ?",
                                (encryption_key, signing_key))
+                # Backfill the salt so the account can be recovered from another device.
+                if existing["salt"] is None and salt is not None:
+                    db.execute("UPDATE accounts SET salt = ? WHERE username = ?", (salt, username))
                 return existing["list_id"]
             if identity:
                 raise StoreError("Signing key already registered")
             list_id = self._new_id(db)
             db.execute("INSERT INTO identities VALUES (?, ?)", (signing_key, encryption_key))
-            db.execute("INSERT INTO accounts VALUES (?, ?, ?, ?)",
-                       (username, signing_key, list_id, int(time.time())))
+            db.execute("INSERT INTO accounts (username, signing_key, list_id, created_at, salt) "
+                       "VALUES (?, ?, ?, ?, ?)",
+                       (username, signing_key, list_id, int(time.time()), salt))
             return list_id
+
+    def get_salt(self, username):
+        """Return the stored PBKDF2 salt for cross-device login.
+
+        Salts are not secret, so this lookup is intentionally unauthenticated: a
+        client on a new device needs the salt before it can derive its keys. For
+        an unknown username we return a stable decoy salt derived from a server
+        secret, so the lookup cannot distinguish registered from unknown accounts.
+        """
+        if not isinstance(username, str) or not username.strip():
+            raise StoreError("Username must be non-empty")
+        with self.transaction() as db:
+            row = db.execute("SELECT salt FROM accounts WHERE username = ?", (username,)).fetchone()
+            if row is not None and row["salt"]:
+                return row["salt"]
+            secret = db.execute("SELECT value FROM meta WHERE key = 'salt_secret'").fetchone()["value"]
+        decoy = hmac.new(secret, username.encode("utf-8"), hashlib.sha256).digest()[:16]
+        return utils.bytes_to_b64(decoy)
 
     def new(self, caller, list_id):
         with self.transaction(write=True) as db:
@@ -257,6 +296,7 @@ class ObjectStore:
             headers = command.get("headers")
             if not self._valid_owner_header(headers, row["encryption_key"]):
                 raise StoreError("Write requires one valid header for the owner")
+            self._check_quota(db, caller, len(ciphertext), replacing=row["ciphertext_size"] or 0)
 
             version = row["content_version"] + 1
             db.execute("""
@@ -267,6 +307,26 @@ class ObjectStore:
             db.execute("INSERT INTO write_audit VALUES (?, ?, ?, ?)",
                        (object_id, version, caller, int(time.time())))
             return version
+
+    def _check_quota(self, db, caller, incoming, *, replacing=0):
+        """Reject a write that would push the owner over their byte quota."""
+        if self.quota_bytes is None:
+            return
+        used = db.execute("""
+            SELECT COALESCE(SUM(length(ciphertext)), 0) AS total FROM objects
+            JOIN accounts USING (list_id)
+            WHERE signing_key = ?
+        """, (caller,)).fetchone()["total"]
+        if used - replacing + incoming > self.quota_bytes:
+            raise StoreError("Storage quota exceeded")
+
+    def delete(self, caller, object_id):
+        """Owner-only deletion of an object and its write history."""
+        with self.transaction(write=True) as db:
+            self._owned_object(db, caller, object_id)
+            # write_audit references objects(object_id); clear it before the object.
+            db.execute("DELETE FROM write_audit WHERE object_id = ?", (object_id,))
+            db.execute("DELETE FROM objects WHERE object_id = ?", (object_id,))
 
     @staticmethod
     def _valid_owner_header(headers, encryption_key):
