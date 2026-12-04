@@ -65,6 +65,7 @@ configs = {
         "storage_root": str(state / "data"),
         "tls_certfile": str(state / "server.crt"),
         "tls_keyfile": str(state / "server.key"),
+        "max_bytes_per_user": 100 * 1024 * 1024,
     },
     "client.json": {
         "server_ip": "127.0.0.1",

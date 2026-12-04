@@ -73,9 +73,12 @@ holds, but every version written after revocation uses a fresh key wrapped
 only for the remaining readers.
 
 Set `max_bytes_per_user` in the server config to cap each owner's total
-stored ciphertext. Signup records the account's PBKDF2 salt on the server,
-so a client on a second machine with the same `username` and `password` but
-no local `salt` recovers it automatically on the next command.
+stored ciphertext; the local setup script enables a 100 MiB cap by default.
+Signup records the account's PBKDF2 salt on the server, so a client on a
+second machine with the same `username` and `password` but no local `salt`
+recovers it automatically on the next command. A fresh client with no cached
+ownership index also recovers it from the server the first time it runs
+`list`.
 
 The server imports legacy accounts, ownership index IDs, and empty object
 records into `object_store.sqlite3` on first startup. Keep using the same

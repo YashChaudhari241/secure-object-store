@@ -6,7 +6,7 @@
 
 - **Owner-only delete.** `delete <object id>` removes the object and its write history in one transaction; non-owners get the same `Invalid object ID` error as for a missing object.
 - **Per-user quotas.** The server config may set `max_bytes_per_user`; a write that would push the owner's total ciphertext over the limit is rejected, and overwriting an object frees its old bytes.
-- **Cross-device salt recovery.** Signup now stores the PBKDF2 salt server-side. A client with no local salt fetches it with an unauthenticated `get_salt` lookup before deriving keys. Unknown usernames return a stable decoy salt, so the lookup cannot enumerate accounts. (This also closes the preliminary-model gap where the salt lived only in the local client config.)
+- **Cross-device salt recovery.** Signup now stores the PBKDF2 salt server-side. A client with no local salt fetches it with an unauthenticated `get_salt` lookup before deriving keys. Unknown usernames return a stable decoy salt, so the lookup cannot enumerate accounts. (This also closes the preliminary-model gap where the salt lived only in the local client config.) A fresh client with no cached ownership index recovers it from the server (`index` command) on its first `list`, and the local setup script enables a 100 MiB default quota so R4's storage cap is on out of the box.
 
 **This branch (`feature/sharing-revocation-expiry`) finishes remaining-plan items 1–3:**
 

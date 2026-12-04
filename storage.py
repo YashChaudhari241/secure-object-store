@@ -268,6 +268,16 @@ class ObjectStore:
                 (list_id,),
             )]
 
+    def owner_index(self, caller):
+        """Resolve the caller's single ownership index, e.g. when a new device
+        has derived the keys but not cached the index object ID."""
+        with self.transaction() as db:
+            accounts = db.execute("SELECT list_id FROM accounts WHERE signing_key = ?",
+                                  (caller,)).fetchall()
+            if len(accounts) != 1:
+                raise StoreError("Signup or specify your ownership index")
+            return accounts[0]["list_id"]
+
     @staticmethod
     def _owned_object(db, caller, object_id, *, include_payload=False):
         columns = "objects.*" if include_payload else """

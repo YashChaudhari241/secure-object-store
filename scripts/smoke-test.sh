@@ -116,8 +116,8 @@ test ! -e "$state_dir/bob-revoked.bin"
 alice read "$shared_id" "$state_dir/output.bin"
 cmp "$state_dir/input.bin" "$state_dir/output.bin"
 
-# Cross-device salt recovery: a config with no salt recovers it from the server,
-# derives the same keys, and finds Alice's existing ownership index.
+# Cross-device setup: a config with no salt and no cached ownership index
+# recovers both from the server, then lists Alice's objects.
 "$python" - "$state_dir" <<'PY'
 import json
 from pathlib import Path
@@ -126,6 +126,7 @@ import sys
 state = Path(sys.argv[1])
 config = json.loads((state / "client.json").read_text())
 config.pop("salt", None)
+config.pop("list_object_id", None)
 (state / "alice2.json").write_text(json.dumps(config))
 PY
 alice2() { "$python" "$repo_dir/client.py" "$state_dir/alice2.json" "$@"; }
