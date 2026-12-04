@@ -22,6 +22,8 @@ SECURE_STORAGE_AUTH_PREFIX = b"secure-storage-auth-v1\x00"
 SECURE_STORAGE_PAYLOAD_PREFIX = b"secure-storage-payload-v1\x00"
 SECURE_STORAGE_OBJECT_PREFIX = b"secure-storage-object-v1\x00"
 SECURE_STORAGE_CEK_WRAP_PREFIX = b"secure-storage-cek-wrap-v1\x00"
+SECURE_STORAGE_GRANT_PREFIX = b"secure-storage-grant-v1\x00"
+SECURE_STORAGE_REVOKE_PREFIX = b"secure-storage-revoke-v1\x00"
 
 def get_keypair(username, password, salt, iterations=100000):
     """
@@ -277,5 +279,64 @@ def verify_authenticator(command_hash_bytes, authenticator, public_key):
     except InvalidSignature:
         return False
 
+    return True
+
+
+def _encode_optional_u64(value):
+    if value is None:
+        return b"\x00"
+    assert isinstance(value, int) and 0 <= value < 2**64, "Optional timestamp out of range"
+    return b"\x01" + value.to_bytes(8, "big")
+
+
+def grant_record(object_id_bytes, grant_id, grantee_key, rights, expires_at):
+    """Canonical bytes an owner signs to authorize a reader.
+
+    Binds the object, a unique grant id, the recipient's signing key, the
+    granted rights, and the expiry, so a stored grant cannot be altered or
+    replayed onto a different object or recipient.
+    """
+    assert isinstance(object_id_bytes, bytes) and len(object_id_bytes) == 16, "Object id must be 16 bytes"
+    assert isinstance(grantee_key, bytes) and len(grantee_key) == 32, "Grantee key must be 32 bytes"
+    assert isinstance(rights, str) and rights, "Rights must be a non-empty string"
+    rights_bytes = rights.encode("utf-8")
+    return (SECURE_STORAGE_GRANT_PREFIX + object_id_bytes + bytes.fromhex(grant_id) + grantee_key +
+            len(rights_bytes).to_bytes(4, "big") + rights_bytes + _encode_optional_u64(expires_at))
+
+
+def sign_grant(object_id_bytes, grant_id, grantee_key, rights, expires_at, private_key):
+    return private_key.sign(grant_record(object_id_bytes, grant_id, grantee_key, rights, expires_at))
+
+
+def verify_grant(object_id_bytes, grant_id, grantee_key, rights, expires_at, signature, public_key):
+    if not isinstance(signature, bytes) or len(signature) != 64:
+        return False
+    try:
+        public_key.verify(signature, grant_record(object_id_bytes, grant_id, grantee_key, rights, expires_at))
+    except InvalidSignature:
+        return False
+    return True
+
+
+def revocation_record(object_id_bytes, grantee_key, base_policy_version, lazy):
+    """Canonical bytes an owner signs to withdraw a reader's access."""
+    assert isinstance(object_id_bytes, bytes) and len(object_id_bytes) == 16, "Object id must be 16 bytes"
+    assert isinstance(grantee_key, bytes) and len(grantee_key) == 32, "Grantee key must be 32 bytes"
+    assert isinstance(base_policy_version, int) and base_policy_version >= 0, "Policy version must be non-negative"
+    return (SECURE_STORAGE_REVOKE_PREFIX + object_id_bytes + grantee_key +
+            base_policy_version.to_bytes(8, "big") + (b"\x01" if lazy else b"\x00"))
+
+
+def sign_revocation(object_id_bytes, grantee_key, base_policy_version, lazy, private_key):
+    return private_key.sign(revocation_record(object_id_bytes, grantee_key, base_policy_version, lazy))
+
+
+def verify_revocation(object_id_bytes, grantee_key, base_policy_version, lazy, signature, public_key):
+    if not isinstance(signature, bytes) or len(signature) != 64:
+        return False
+    try:
+        public_key.verify(signature, revocation_record(object_id_bytes, grantee_key, base_policy_version, lazy))
+    except InvalidSignature:
+        return False
     return True
 

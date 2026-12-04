@@ -77,7 +77,7 @@ class ObjectStoreTests(unittest.TestCase):
             self.store.write(self.owner, self.object_id, command)
         command["base_policy_version"] = 0
         command["headers"].append(command["headers"][0])
-        with self.assertRaisesRegex(StoreError, "one valid header for the owner"):
+        with self.assertRaisesRegex(StoreError, "Headers must cover exactly the current readers"):
             self.store.write(self.owner, self.object_id, command)
         self.assertEqual(self.store.info(self.owner, self.object_id)["content_version"], 0)
 
