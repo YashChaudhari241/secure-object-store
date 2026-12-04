@@ -379,7 +379,13 @@ def main(argv=None):
                     else:
                         list_id = config.get("list_object_id")
                         if list_id is None:
-                            raise ValueError("Run signup to retrieve your ownership index")
+                            # Recover the ownership index from the server (e.g. a new device).
+                            index = send_command(sock, {"cmd": "index"}, signing_key)
+                            if index.get("status") != "ok":
+                                raise ValueError(index.get("message", "Could not resolve ownership index"))
+                            list_id = index["list_object_id"]
+                            config["list_object_id"] = list_id
+                            save_config(args.config_file, config)
                         response = send_command(sock, {"cmd": "list", "object_id": list_id}, signing_key)
                 else:
                     response = send_command(sock, {"cmd": command, "object_id": args.object_id}, signing_key)

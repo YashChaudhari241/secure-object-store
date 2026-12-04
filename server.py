@@ -75,6 +75,8 @@ def dispatch(command, store):
         return {"status": "ok", "object_id": store.new(caller, list_id)}
     if action == "recipient_key":
         return {"status": "ok", "recipient": store.recipient_key(caller, command.get("username"))}
+    if action == "index":
+        return {"status": "ok", "list_object_id": store.owner_index(caller)}
     if action == "list_shared":
         return {"status": "ok", "object_ids": store.list_shared(caller)}
     if action not in ("info", "list", "read", "write", "delete", "share", "revoke"):

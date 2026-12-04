@@ -132,6 +132,12 @@ class ObjectStoreTests(unittest.TestCase):
             store.write(self.owner, self.object_id, self.make_write(b"4321", base_version=1)), 2
         )
 
+    def test_owner_index_resolves_single_account(self):
+        self.assertEqual(self.store.owner_index(self.owner), self.list_id)
+        stranger = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        with self.assertRaisesRegex(StoreError, "Signup or specify your ownership index"):
+            self.store.owner_index(stranger)
+
     def test_salt_recovery_returns_stored_salt_and_stable_decoy(self):
         salt = utils.bytes_to_b64(b"0123456789abcdef")
         bob_signing = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
