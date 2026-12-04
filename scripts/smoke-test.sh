@@ -94,4 +94,29 @@ test ! -e "$state_dir/bob-output.bin"
 alice write "$object_id" "$state_dir/empty.bin"
 alice read "$object_id" "$state_dir/output.bin"
 cmp "$state_dir/empty.bin" "$state_dir/output.bin"
-printf 'TLS smoke test passed for binary and empty files and owner-only access.\n'
+
+# Cross-device salt recovery: a config with no salt recovers it from the server,
+# derives the same keys, and finds Alice's existing ownership index.
+"$python" - "$state_dir" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+state = Path(sys.argv[1])
+config = json.loads((state / "client.json").read_text())
+config.pop("salt", None)
+(state / "alice2.json").write_text(json.dumps(config))
+PY
+alice2() { "$python" "$repo_dir/client.py" "$state_dir/alice2.json" "$@"; }
+alice2 list | grep -Fx "$object_id" >/dev/null
+
+# Owner-only delete removes the object for every client.
+alice delete "$object_id"
+if alice2 info "$object_id" >"$state_dir/deleted.log" 2>&1; then
+    printf 'A deleted object is still accessible.\n' >&2
+    exit 1
+fi
+grep -Fx 'info failed: Invalid object ID' "$state_dir/deleted.log" >/dev/null
+alice2 list | grep -Fx "$object_id" && { printf 'Deleted object still listed.\n' >&2; exit 1; } || true
+
+printf 'TLS smoke test passed for binary/empty round trips, owner-only access, salt recovery, and delete.\n'

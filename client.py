@@ -88,11 +88,32 @@ def send_command(sock, command_dict, signing_key):
     
 
 
+def recover_salt(server_ip, server_port, tls_context, username):
+    """Fetch an account's salt from the server before any keys exist locally.
+
+    This runs on a second device where the client config has no salt yet. The
+    request is unauthenticated because the salt is required to derive the key
+    that would authenticate it; salts are not secret.
+    """
+    with socket.create_connection((server_ip, server_port), timeout=30) as raw_sock:
+        with tls_context.wrap_socket(raw_sock, server_hostname=server_ip) as sock:
+            payload = utils.serialize_command({"cmd": "get_salt", "username": username}).encode("utf-8")
+            utils.send_message(sock, payload)
+            response_data = utils.recv_message(sock)
+            if response_data is None:
+                raise ConnectionError("Server closed without a response")
+            response = utils.deserialize_command(response_data.decode("utf-8"))
+    if response.get("status") != "ok" or not isinstance(response.get("salt"), str):
+        raise ValueError(response.get("message", "Could not recover salt"))
+    return response["salt"]
+
+
 def cmd_signup(sock, config, signing_key, encryption_key):
     request = {
         "cmd": "signup",
         "username": config["username"],
         "encryption_key": encryption_key.public_key().public_bytes_raw(),
+        "salt": config["salt"],
     }
     response = send_command(sock, request, signing_key)
     if response.get("status") == "ok":
@@ -149,10 +170,10 @@ def parse_args(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("signup", "new", "list"):
         commands.add_parser(name)
-    for name in ("info", "read", "write"):
+    for name in ("info", "read", "write", "delete"):
         command = commands.add_parser(name)
         command.add_argument("object_id")
-        if name != "info":
+        if name in ("read", "write"):
             command.add_argument("file", type=Path)
     args = parser.parse_args(argv)
     if hasattr(args, "object_id") and not Objects.is_valid_id(args.object_id):
@@ -165,9 +186,17 @@ def main(argv=None):
     command = args.command
     try:
         config = load_config(args.config_file)
-        if command != "signup" and not config.get("salt"):
-            raise ValueError("Run signup first")
+        server_ip = config.get("server_ip", "127.0.0.1")
+        server_port = config.get("server_port", 8282)
+        tls_context = ssl.create_default_context(cafile=config.get("tls_ca_file"))
+
         new_salt = not config.get("salt")
+        if new_salt and command != "signup":
+            # Cross-device recovery: pull the salt from the server, then save it.
+            username = config.get("username") or input("Enter username: ")
+            assert isinstance(username, str) and len(username) > 0, "Username must be non-empty string"
+            config["username"] = username
+            config["salt"] = recover_salt(server_ip, server_port, tls_context, username)
         signing_key, encryption_key = get_keypair_from_config(config)
         # Persist the salt before signup so a lost response cannot strand the account.
         if new_salt:
@@ -179,9 +208,6 @@ def main(argv=None):
             if len(data) > crypto.MAX_FILE_BYTES:
                 raise ValueError(f"File exceeds the {crypto.MAX_FILE_BYTES}-byte limit")
 
-        server_ip = config.get("server_ip", "127.0.0.1")
-        server_port = config.get("server_port", 8282)
-        tls_context = ssl.create_default_context(cafile=config.get("tls_ca_file"))
         with socket.create_connection((server_ip, server_port), timeout=30) as raw_sock:
             with tls_context.wrap_socket(raw_sock, server_hostname=server_ip) as sock:
                 if command == "signup":
@@ -193,6 +219,8 @@ def main(argv=None):
                 elif command == "new":
                     request = {"cmd": "new", "list_object_id": config.get("list_object_id")}
                     response = send_command(sock, request, signing_key)
+                elif command == "delete":
+                    response = send_command(sock, {"cmd": "delete", "object_id": args.object_id}, signing_key)
                 else:
                     object_id = config.get("list_object_id") if command == "list" else args.object_id
                     if object_id is None:

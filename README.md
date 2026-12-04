@@ -38,11 +38,18 @@ python client.py client.json write "$object_id" ./input.bin
 python client.py client.json list
 python client.py client.json info "$object_id"
 python client.py client.json read "$object_id" ./output.bin
+python client.py client.json delete "$object_id"
 ```
 
 `new` reserves an object ID. The first `write` uploads its contents, which
 can be empty. The client verifies downloaded content before replacing the
-destination file.
+destination file. `delete` is owner-only and removes the object and its
+write history.
+
+Set `max_bytes_per_user` in the server config to cap each owner's total
+stored ciphertext. Signup records the account's PBKDF2 salt on the server,
+so a client on a second machine with the same `username` and `password` but
+no local `salt` recovers it automatically on the next command.
 
 The server imports legacy accounts, ownership index IDs, and empty object
 records into `object_store.sqlite3` on first startup. Keep using the same
