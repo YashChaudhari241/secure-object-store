@@ -33,3 +33,13 @@ sign-then-encrypt with a fresh AES-GCM content key bound to the object ID and
 version, CEK wrapping and unwrapping via ephemeral X25519 and HKDF so each
 reader gets its own key header, the request authenticators (timestamp + nonce),
 and the owner-signed grant and revocation records.
+
+## Paresh Devlekar — Client CLI, tests, tooling & docs (`client.py`, `tests/`, `scripts/`, `README.md`)
+
+I built the client CLI (signup, new, list, info, read, write, delete, share,
+revoke, list --shared) with per-command signing and the cross-device salt and
+ownership-index recovery. I wrote the crypto, storage, and sharing/revocation
+test suites — including offline expiry, remaining-reader access during a
+pending rekey, a cached CEK against old vs new ciphertext, replayed shares, and
+write/revoke races in both orders — plus `setup-local.sh`, the end-to-end
+`smoke-test.sh`, and the README.
