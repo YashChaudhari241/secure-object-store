@@ -14,3 +14,13 @@ ciphertext). I also added the expiry sweep that denies access even while the
 owner is offline, the base-version/base-policy stale checks for write/revoke
 races, header-set validation, the audit log, quotas, delete, and salt and
 ownership-index recovery.
+
+## Yash Chaudhari — Server, transport & request authentication (`server.py`, `utils.py`)
+
+I built the server and wire protocol: the TLS server, length-prefixed JSON
+framing with a 32 MiB cap, handshake and request-frame deadlines, and a bounded
+worker pool so one client cannot exhaust resources. I wrote the command
+dispatch and the request authentication that verifies each Ed25519 authenticator
+and records nonces in a persistent table to block replays for the 120-second
+window, plus the unauthenticated salt lookup a new device needs before it has
+keys.
