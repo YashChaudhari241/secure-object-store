@@ -24,3 +24,12 @@ dispatch and the request authentication that verifies each Ed25519 authenticator
 and records nonces in a persistent table to block replays for the 120-second
 window, plus the unauthenticated salt lookup a new device needs before it has
 keys.
+
+## Paras Mittal — Client-side cryptography (`crypto.py`)
+
+I built the cryptographic core: deriving the Ed25519 signing and X25519
+encryption keys from account credentials (PBKDF2 then HKDF), per-version
+sign-then-encrypt with a fresh AES-GCM content key bound to the object ID and
+version, CEK wrapping and unwrapping via ephemeral X25519 and HKDF so each
+reader gets its own key header, the request authenticators (timestamp + nonce),
+and the owner-signed grant and revocation records.
