@@ -1,45 +1,43 @@
 # Contributions
 
-We split the work into four parts. Each member's comment below describes the
-part they worked on. (Each entry was committed by its author.)
+We split the work into four parts. Each member's comment describes the part
+they worked on.
 
-## San Yi — Storage, access control, sharing & revocation (`storage.py`)
+## San Yi — Storage and access control
 
-I built the SQLite storage layer and access control: the schema and
-transactions, owner-signed share grants (recipient, read rights, unique ID,
-optional expiry) with per-reader key headers, and both revocation modes —
-active (swap the re-encrypted ciphertext, drop the grant/header, bump policy
-version and key epoch) and lazy (drop the grant/header, flag rekey, leave the
-ciphertext). I also added the expiry sweep that denies access even while the
-owner is offline, the base-version/base-policy stale checks for write/revoke
-races, header-set validation, the audit log, quotas, delete, and salt and
-ownership-index recovery.
+I owned how objects and permissions are stored and enforced. An object keeps
+versioned ciphertext, a key header per reader, and its grants together. Sharing
+grants are owner-signed and can expire; revocation is either active, which
+re-encrypts under a new key for the remaining readers at once, or lazy, which
+removes access immediately and defers re-encryption to the next write. Expired
+grants are dropped the moment someone touches the object, so access ends even
+while the owner is offline, and version checks reject a write and a revocation
+that race each other.
 
-## Yash Chaudhari — Server, transport & request authentication (`server.py`, `utils.py`)
+## Yash Chaudhari — Server, transport, and request authentication
 
-I built the server and wire protocol: the TLS server, length-prefixed JSON
-framing with a 32 MiB cap, handshake and request-frame deadlines, and a bounded
-worker pool so one client cannot exhaust resources. I wrote the command
-dispatch and the request authentication that verifies each Ed25519 authenticator
-and records nonces in a persistent table to block replays for the 120-second
-window, plus the unauthenticated salt lookup a new device needs before it has
-keys.
+I owned how clients reach the server safely. Traffic runs over TLS in
+size-bounded, length-framed messages with strict timeouts, and a limited pool
+of workers keeps one client from starving the rest. Every request carries a
+signed, timestamped, single-use token; the server checks the signature and
+remembers the token so a captured request cannot be replayed within its short
+validity window.
 
-## Paras Mittal — Client-side cryptography (`crypto.py`)
+## Paras Mittal — Client-side cryptography
 
-I built the cryptographic core: deriving the Ed25519 signing and X25519
-encryption keys from account credentials (PBKDF2 then HKDF), per-version
-sign-then-encrypt with a fresh AES-GCM content key bound to the object ID and
-version, CEK wrapping and unwrapping via ephemeral X25519 and HKDF so each
-reader gets its own key header, the request authenticators (timestamp + nonce),
-and the owner-signed grant and revocation records.
+I owned the encryption so the server only ever sees ciphertext. Each account's
+keys come deterministically from its credentials. Content is signed and sealed
+under a fresh key for every version, tied to the object and version so a stored
+copy cannot be passed off as a different one. That content key is sealed
+separately for each authorized reader, and owners sign the records that grant
+or revoke access.
 
-## Paresh Devlekar — Client CLI, tests, tooling & docs (`client.py`, `tests/`, `scripts/`, `README.md`)
+## Paresh Devlekar — Client interface, testing, and tooling
 
-I built the client CLI (signup, new, list, info, read, write, delete, share,
-revoke, list --shared) with per-command signing and the cross-device salt and
-ownership-index recovery. I wrote the crypto, storage, and sharing/revocation
-test suites — including offline expiry, remaining-reader access during a
-pending rekey, a cached CEK against old vs new ciphertext, replayed shares, and
-write/revoke races in both orders — plus `setup-local.sh`, the end-to-end
-`smoke-test.sh`, and the README.
+I owned the user-facing client and how we verify the system. The client drives
+the full object lifecycle and sharing, signs each command, and lets a new
+device start from only a username and password. I wrote the tests that pin down
+the security properties — denial after expiry, a remaining reader keeping
+access, an old key failing on new content, replays being rejected, and racing
+changes resolving safely — and the scripts that stand up and exercise a local
+deployment end to end.
