@@ -22,6 +22,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+printf 'Preparing test files and TLS.\n'
 port=$(python3 - <<'PY'
 import socket
 
@@ -49,6 +50,7 @@ alice.write_text(json.dumps({**config, "password": secrets.token_urlsafe(24)}))
 (state / "input.bin").write_bytes(bytes(range(256)))
 PY
 
+printf 'Starting the TLS server.\n'
 "$python" -u "$repo_dir/server.py" "$state_dir/server.json" >"$state_dir/server.log" 2>&1 &
 server_pid=$!
 "$python" - "$state_dir/server.crt" "$port" <<'PY'
@@ -74,14 +76,17 @@ PY
 alice() { "$python" "$repo_dir/client.py" "$state_dir/client.json" "$@"; }
 bob() { "$python" "$repo_dir/client.py" "$state_dir/bob.json" "$@"; }
 
+printf '\nSigning up Alice and Bob.\n'
 alice signup >/dev/null
 bob signup >/dev/null
+printf 'Alice uploads a binary file.\n'
 object_id=$(alice new)
 alice write "$object_id" "$state_dir/input.bin"
 alice list | grep -Fx "$object_id" >/dev/null
 alice info "$object_id"
 alice read "$object_id" "$state_dir/output.bin"
 cmp "$state_dir/input.bin" "$state_dir/output.bin"
+printf 'Alice downloaded matching bytes.\n'
 
 if bob read "$object_id" "$state_dir/bob-output.bin" >"$state_dir/bob.log" 2>&1; then
     printf 'A non-owner unexpectedly downloaded the object.\n' >&2
@@ -89,7 +94,9 @@ if bob read "$object_id" "$state_dir/bob-output.bin" >"$state_dir/bob.log" 2>&1;
 fi
 grep -Fx 'read failed: Invalid object ID' "$state_dir/bob.log" >/dev/null
 test ! -e "$state_dir/bob-output.bin"
+printf 'Bob was denied before sharing.\n'
 
+printf 'Checking an empty file.\n'
 : >"$state_dir/empty.bin"
 alice write "$object_id" "$state_dir/empty.bin"
 alice read "$object_id" "$state_dir/output.bin"
@@ -97,6 +104,7 @@ cmp "$state_dir/empty.bin" "$state_dir/output.bin"
 
 # Sharing and revocation: Alice shares a second object with Bob, who can read it
 # until Alice revokes him, after which the server denies him.
+printf '\nAlice shares a second file with Bob.\n'
 shared_id=$(alice new)
 alice write "$shared_id" "$state_dir/input.bin"
 alice share "$shared_id" bob
@@ -104,7 +112,9 @@ alice info "$shared_id" | grep -F '"username": "bob"' >/dev/null
 bob list --shared | grep -Fx "$shared_id" >/dev/null
 bob read "$shared_id" "$state_dir/bob-shared.bin"
 cmp "$state_dir/input.bin" "$state_dir/bob-shared.bin"
+printf 'Bob downloaded matching bytes.\n'
 
+printf 'Alice revokes Bob and re-encrypts the file.\n'
 alice revoke "$shared_id" bob
 if bob read "$shared_id" "$state_dir/bob-revoked.bin" >"$state_dir/revoked.log" 2>&1; then
     printf 'A revoked reader unexpectedly downloaded the object.\n' >&2
@@ -112,12 +122,15 @@ if bob read "$shared_id" "$state_dir/bob-revoked.bin" >"$state_dir/revoked.log" 
 fi
 grep -Fx 'read failed: Invalid object ID' "$state_dir/revoked.log" >/dev/null
 test ! -e "$state_dir/bob-revoked.bin"
+printf 'Bob was denied after revocation.\n'
 # Alice can still read the re-encrypted content.
 alice read "$shared_id" "$state_dir/output.bin"
 cmp "$state_dir/input.bin" "$state_dir/output.bin"
+printf 'Alice can still read the file.\n'
 
 # Cross-device setup: a config with no salt and no cached ownership index
 # recovers both from the server, then lists Alice's objects.
+printf '\nChecking sign-in from a fresh client.\n'
 "$python" - "$state_dir" <<'PY'
 import json
 from pathlib import Path
@@ -133,6 +146,7 @@ alice2() { "$python" "$repo_dir/client.py" "$state_dir/alice2.json" "$@"; }
 alice2 list | grep -Fx "$object_id" >/dev/null
 
 # Owner-only delete removes the object for every client.
+printf 'Alice deletes the first file.\n'
 alice delete "$object_id"
 if alice2 info "$object_id" >"$state_dir/deleted.log" 2>&1; then
     printf 'A deleted object is still accessible.\n' >&2
